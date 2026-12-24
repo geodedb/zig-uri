@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `parseUris`, `validateUris` and `normalizeUris` left results undefined when
+  the thread pool accepted only a part of the batch or was cancelled. The
+  calling thread now does what the pool does not (SONNY-8480).
+
 ## [0.1.18] - 2026-12-21
 
 ### Changed

@@ -147,6 +147,36 @@ pub const ParseResult = struct {
 
 const MAX_CHUNKS = 64;
 
+/// Run every task once and return when all are done. The pool may accept
+/// none or only the first part of a batch, and drops waiting tasks when it is
+/// cancelled; the calling thread runs those. The tasks of this file do not
+/// use their `TaskContext`.
+fn runBatch(pool: *tp.ThreadPool, tasks: []const tp.BatchTask) void {
+    const Tracked = struct {
+        task: tp.BatchTask,
+        done: bool = false,
+
+        fn run(ctx: *anyopaque, runtime: *tp.TaskContext) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.task.task_fn(self.task.ctx, runtime);
+            self.done = true;
+        }
+    };
+    var tracked: [MAX_CHUNKS]Tracked = undefined;
+    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
+    for (tasks, tracked[0..tasks.len], batch[0..tasks.len]) |task, *t, *b| {
+        t.* = .{ .task = task };
+        b.* = .{ .task_fn = Tracked.run, .ctx = t };
+    }
+    // Not `pool.waitGroup()`, which asserts that the pool still runs.
+    var wg: tp.WaitGroup = .{};
+    const accepted = if (pool.submitBatch(batch[0..tasks.len], .{ .wait_group = &wg })) |result| result.submitted else |_| 0;
+    var unused: tp.TaskContext = undefined;
+    for (tracked[accepted..tasks.len]) |*t| Tracked.run(t, &unused);
+    wg.wait();
+    for (tracked[0..accepted]) |*t| if (!t.done) Tracked.run(t, &unused);
+}
+
 const ParseChunk = struct {
     inputs: []const []const u8,
     results: []ParseResult,
@@ -195,12 +225,7 @@ pub fn parseUris(
         i = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        for (inputs, 0..) |input, j| results[j] = parseUri(input);
-        return;
-    };
-    wg.wait();
+    runBatch(pool, batch[0..n]);
 }
 
 /// Parse a single URI by delegating to the core uri.zig parser.
@@ -307,12 +332,7 @@ pub fn validateUris(
         i = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        for (inputs, 0..) |input, j| results[j] = validateUri(input);
-        return;
-    };
-    wg.wait();
+    runBatch(pool, batch[0..n]);
 }
 
 /// Validate a single URI by delegating to the core uri.zig parser.
@@ -408,12 +428,7 @@ pub fn normalizeUris(
         i = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        for (inputs, 0..) |input, j| results[j] = normalizeUri(allocator, input);
-        return;
-    };
-    wg.wait();
+    runBatch(pool, batch[0..n]);
 }
 
 /// Normalize a single URI by delegating to the core uri.zig parser and normalizer.
@@ -674,4 +689,123 @@ test "normalizeUris covers all inputs for large batches (no tail-drop)" {
         try std.testing.expect(r.success);
         if (r.normalized) |s| allocator.free(s);
     }
+}
+
+// Every item is processed exactly once, whatever the pool does with a batch.
+
+const max_items = 1025;
+const item_counts = [_]usize{ 1, 63, 64, 65, 127, 129, 1000, max_items };
+
+/// Keeps the only worker of a test pool busy until the batch under test was
+/// submitted or, with `cancelled`, until it was cancelled.
+const Gate = struct {
+    pool: *tp.ThreadPool,
+    cancelled: bool,
+    entered: std.atomic.Value(bool) = .init(false),
+
+    fn hold(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
+        const self: *Gate = @ptrCast(@alignCast(ctx_ptr));
+        self.entered.store(true, .release);
+        while (true) {
+            const stats = self.pool.statsSnapshot();
+            if (if (self.cancelled) stats.cancelled > 0 else stats.submitted > 1) return;
+            std.Thread.yield() catch {};
+        }
+    }
+
+    fn cancel(self: *Gate) void {
+        while (self.pool.statsSnapshot().submitted < 2) std.Thread.yield() catch {};
+        self.pool.shutdown(.cancel_pending, null) catch {};
+    }
+};
+
+/// Runs `check` with every item count, then with a pool that takes only one
+/// task of the batch, one that cancels the batch and one that is shut down.
+fn checkEveryItem(check: *const fn (len: usize) anyerror!void) !void {
+    defer deinitPool();
+    for (item_counts) |len| {
+        errdefer std.debug.print("item count {d}\n", .{len});
+        try check(len);
+    }
+    for ([_]bool{ false, true }) |cancelled| {
+        errdefer std.debug.print("batch cancelled: {}\n", .{cancelled});
+        deinitPool();
+        global_pool = try tp.ThreadPool.init(std.heap.page_allocator, .{
+            .min_threads = 1,
+            .max_threads = 1,
+            .queue_capacity = if (cancelled) 128 else 2,
+        });
+        @atomicStore(bool, &pool_initialized, true, .release);
+        const pool = getPool();
+        var gate: Gate = .{ .pool = pool, .cancelled = cancelled };
+        _ = try pool.submit(Gate.hold, &gate, .{});
+        while (!gate.entered.load(.acquire)) std.Thread.yield() catch {};
+        const canceller = if (cancelled) try std.Thread.spawn(.{}, Gate.cancel, .{&gate}) else null;
+        defer if (canceller) |t| t.join();
+        try check(max_items);
+    }
+    errdefer std.debug.print("pool shut down\n", .{});
+    try check(max_items);
+}
+
+/// The URI `i` has the port `i`.
+fn testInputs(buffer: *[max_items][16]u8, inputs: *[max_items][]const u8) !void {
+    for (buffer, inputs, 0..) |*text, *input, i| input.* = try std.fmt.bufPrint(text, "HTTP://H:{d}/", .{i});
+}
+
+fn checkParse(len: usize) !void {
+    var buffer: [max_items][16]u8 = undefined;
+    var inputs: [max_items][]const u8 = undefined;
+    try testInputs(&buffer, &inputs);
+    var results: [max_items]ParseResult = undefined;
+    @memset(&results, .{ .components = null, .success = false, .error_msg = null });
+    parseUris(inputs[0..len], results[0..len]);
+    for (results[0..len], 0..) |result, i| {
+        try std.testing.expectEqual(i, (result.components orelse return error.NoResult).port.?);
+    }
+}
+
+test "parseUris parses every URI" {
+    try checkEveryItem(checkParse);
+}
+
+fn checkValidate(len: usize) !void {
+    var inputs: [max_items][]const u8 = undefined;
+    var results: [max_items]ValidateResult = undefined;
+    for (&inputs, &results, 0..) |*input, *result, i| {
+        input.* = if (i % 2 == 0) "http://h:1/" else "http://h:x/";
+        result.* = .{ .valid = i % 2 != 0, .error_msg = null };
+    }
+    validateUris(inputs[0..len], results[0..len]);
+    for (results[0..len], 0..) |result, i| {
+        try std.testing.expectEqual(i % 2 == 0, result.valid);
+        try std.testing.expectEqual(i % 2 == 0, result.error_msg == null);
+    }
+}
+
+test "validateUris validates every URI" {
+    try checkEveryItem(checkValidate);
+}
+
+fn checkNormalize(len: usize) !void {
+    var buffer: [max_items][16]u8 = undefined;
+    var inputs: [max_items][]const u8 = undefined;
+    try testInputs(&buffer, &inputs);
+    var results: [max_items]NormalizeResult = undefined;
+    @memset(&results, .{ .normalized = null, .success = false, .error_msg = null });
+    // A URI normalized twice would leak its first result.
+    normalizeUris(std.testing.allocator, inputs[0..len], results[0..len]);
+    defer for (results[0..len]) |result| if (result.normalized) |text| std.testing.allocator.free(text);
+    for (results[0..len], 0..) |result, i| {
+        if (i == 80) continue; // The default port is removed.
+        var expected: [16]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&expected, "http://h:{d}/", .{i}),
+            result.normalized orelse return error.NoResult,
+        );
+    }
+}
+
+test "normalizeUris normalizes every URI once" {
+    try checkEveryItem(checkNormalize);
 }
