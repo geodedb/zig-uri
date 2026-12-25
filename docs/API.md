@@ -34,7 +34,11 @@ pub const Uri = struct {
     userinfo: ?[]const u8 = null,
 
     /// The host component (e.g., "example.com", "[::1]")
+    /// Null without an authority, and also if its host is empty
     host: ?[]const u8 = null,
+
+    /// Whether there is an authority with an empty host ("file:///a")
+    empty_host: bool = false,
 
     /// The port number (e.g., 80, 443, 8080)
     port: ?u16 = null,
@@ -70,7 +74,7 @@ pub const Uri = struct {
 |--------|-------------|
 | `isAbsolute()` | Returns true if URI has a scheme |
 | `isRelative()` | Returns true if URI has no scheme |
-| `hasAuthority()` | Returns true if URI has a host |
+| `hasAuthority()` | Returns true if URI has an authority, even an empty one (`file:///a`) |
 | `isUrn()` | Returns true if scheme is "urn" |
 | `authority()` | Returns the authority component as a string |
 | `format(writer)` | Writes URI to a writer (Zig 0.16 custom format; use `"{f}"`) |

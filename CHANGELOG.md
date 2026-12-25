@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parseUris`, `validateUris` and `normalizeUris` left results undefined when
   the thread pool accepted only a part of the batch or was cancelled. The
   calling thread now does what the pool does not (SONNY-8480).
+- `resolve`, `normalize` and `format` follow RFC 3986 for an empty authority
+  (`file:///a`, new field `Uri.empty_host`; `host` stays null), for a path that
+  starts with `//` or looks like a scheme, and for an empty reference, which
+  keeps the path of the base. The path of a URN ends before its query and
+  fragment, and a namespace identifier has only letters, digits and hyphens
+  (`error.InvalidScheme`) (SONNY-8554).
 
 ## [0.1.18] - 2026-12-21
 
