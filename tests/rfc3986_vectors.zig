@@ -476,3 +476,190 @@ test "Uri.format reconstructs URI correctly" {
         try std.testing.expectEqualStrings(test_uri, formatted);
     }
 }
+
+// =============================================================================
+// Resolution and recomposition (RFC 3986 Sections 5.2 - 5.4)
+// =============================================================================
+
+const Resolution = struct { base: []const u8, reference: []const u8, expected: []const u8 };
+
+fn expectResolutions(cases: []const Resolution) !void {
+    const allocator = std.testing.allocator;
+    for (cases) |case| {
+        errdefer std.debug.print("base '{s}', reference '{s}'\n", .{ case.base, case.reference });
+        const base = try uri.parse(case.base);
+        const reference = try uri.parse(case.reference);
+        var resolved = try uri.resolve(allocator, base, reference);
+        defer resolved.deinit(allocator);
+        try std.testing.expectEqualStrings(case.expected, resolved.raw);
+        // Where the target can be parsed at all, it has the same authority.
+        const again = uri.parse(resolved.raw) catch continue;
+        try std.testing.expectEqual(resolved.hasAuthority(), again.hasAuthority());
+        try std.testing.expectEqualDeep(resolved.authority(), again.authority());
+    }
+}
+
+test "RFC 3986 Section 5.4 - every example" {
+    const base = "http://a/b/c/d;p?q";
+    const examples = [_][2][]const u8{
+        // 5.4.1 Normal examples
+        .{ "g:h", "g:h" },
+        .{ "g", "http://a/b/c/g" },
+        .{ "./g", "http://a/b/c/g" },
+        .{ "g/", "http://a/b/c/g/" },
+        .{ "/g", "http://a/g" },
+        .{ "//g", "http://g" },
+        .{ "?y", "http://a/b/c/d;p?y" },
+        .{ "g?y", "http://a/b/c/g?y" },
+        .{ "#s", "http://a/b/c/d;p?q#s" },
+        .{ "g#s", "http://a/b/c/g#s" },
+        .{ "g?y#s", "http://a/b/c/g?y#s" },
+        .{ ";x", "http://a/b/c/;x" },
+        .{ "g;x", "http://a/b/c/g;x" },
+        .{ "g;x?y#s", "http://a/b/c/g;x?y#s" },
+        .{ "", "http://a/b/c/d;p?q" },
+        .{ ".", "http://a/b/c/" },
+        .{ "./", "http://a/b/c/" },
+        .{ "..", "http://a/b/" },
+        .{ "../", "http://a/b/" },
+        .{ "../g", "http://a/b/g" },
+        .{ "../..", "http://a/" },
+        .{ "../../", "http://a/" },
+        .{ "../../g", "http://a/g" },
+        // 5.4.2 Abnormal examples
+        .{ "../../../g", "http://a/g" },
+        .{ "../../../../g", "http://a/g" },
+        .{ "/./g", "http://a/g" },
+        .{ "/../g", "http://a/g" },
+        .{ "g.", "http://a/b/c/g." },
+        .{ ".g", "http://a/b/c/.g" },
+        .{ "g..", "http://a/b/c/g.." },
+        .{ "..g", "http://a/b/c/..g" },
+        .{ "./../g", "http://a/b/g" },
+        .{ "./g/.", "http://a/b/c/g/" },
+        .{ "g/./h", "http://a/b/c/g/h" },
+        .{ "g/../h", "http://a/b/c/h" },
+        .{ "g;x=1/./y", "http://a/b/c/g;x=1/y" },
+        .{ "g;x=1/../y", "http://a/b/c/y" },
+        .{ "g?y/./x", "http://a/b/c/g?y/./x" },
+        .{ "g?y/../x", "http://a/b/c/g?y/../x" },
+        .{ "g#s/./x", "http://a/b/c/g#s/./x" },
+        .{ "g#s/../x", "http://a/b/c/g#s/../x" },
+        .{ "http:g", "http:g" },
+    };
+    for (examples) |example| {
+        try expectResolutions(&.{.{ .base = base, .reference = example[0], .expected = example[1] }});
+    }
+}
+
+test "RFC 3986 Section 5.3 - an empty authority is not a missing one" {
+    try expectResolutions(&.{
+        .{ .base = "file:///a/b", .reference = "c", .expected = "file:///a/c" },
+        .{ .base = "file:///a/b", .reference = "/c", .expected = "file:///c" },
+        .{ .base = "file:///a/b", .reference = "?q", .expected = "file:///a/b?q" },
+        .{ .base = "file:///a/b", .reference = "", .expected = "file:///a/b" },
+        .{ .base = "file://", .reference = "c", .expected = "file:///c" },
+        .{ .base = "http://h/x", .reference = "///a", .expected = "http:///a" },
+        .{ .base = "http://h/x", .reference = "//", .expected = "http://" },
+        .{ .base = "http://h/x", .reference = "//:80", .expected = "http://:80" },
+        .{ .base = "http://h/x", .reference = "//u@/p", .expected = "http://u@/p" },
+        .{ .base = "http://h/x", .reference = "file:///a", .expected = "file:///a" },
+    });
+
+    const allocator = std.testing.allocator;
+    const empty = try uri.parse("http://u@:80/p");
+    // A caller that requires a host still finds none.
+    try std.testing.expect(empty.host == null);
+    try std.testing.expect(empty.hasAuthority());
+    try std.testing.expectEqualStrings("u@:80", empty.authority().?);
+    try std.testing.expectEqualStrings("", (try uri.parse("file:///a")).authority().?);
+    try std.testing.expect(!(try uri.parse("file:/a")).hasAuthority());
+    try std.testing.expect((try uri.parse("file:/a")).authority() == null);
+
+    var copy = try empty.dupe(allocator);
+    defer copy.deinit(allocator);
+    try std.testing.expect(copy.hasAuthority());
+
+    for ([_][2][]const u8{
+        .{ "FILE:///a/./b", "file:///a/b" },
+        .{ "file://", "file:///" },
+        .{ "http://:80/", "http:///" },
+        .{ "http://u@/", "http://u@/" },
+    }) |case| {
+        var normalized = try uri.normalize(allocator, try uri.parse(case[0]));
+        defer normalized.deinit(allocator);
+        try std.testing.expectEqualStrings(case[1], normalized.raw);
+    }
+}
+
+test "RFC 3986 Section 5.2.2 - an empty reference keeps the base path" {
+    try expectResolutions(&.{
+        .{ .base = "http://h/a/../b", .reference = "", .expected = "http://h/a/../b" },
+        .{ .base = "http://h/a/./b?x", .reference = "?y", .expected = "http://h/a/./b?y" },
+        .{ .base = "http://h/a/./b?x", .reference = "#f", .expected = "http://h/a/./b?x#f" },
+        .{ .base = "http://h/a/../b", .reference = "c", .expected = "http://h/c" },
+    });
+}
+
+test "RFC 3986 Section 3.3 - a path never becomes an authority or a scheme" {
+    try expectResolutions(&.{
+        .{ .base = "a:b", .reference = "../..//", .expected = "a:/" },
+        .{ .base = "x:y", .reference = "a:b/../..//", .expected = "a:/.//" },
+        .{ .base = "a:/x", .reference = "/.//h/p", .expected = "a:/.//h/p" },
+        .{ .base = "a:/x", .reference = "/..//h/p", .expected = "a:/.//h/p" },
+        // With an authority, the path may start with "//".
+        .{ .base = "http://a/x", .reference = "/.//h/p", .expected = "http://a//h/p" },
+        .{ .base = "file:///x", .reference = "/.//h/p", .expected = "file:////h/p" },
+        .{ .base = "/x", .reference = "/.//h/p", .expected = "/.//h/p" },
+        .{ .base = "x", .reference = "./a:b", .expected = "./a:b" },
+    });
+
+    const allocator = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "a:b/../..//h", "a:/.//h" },
+        .{ "a:/.//h", "a:/.//h" },
+        .{ "/.//h/p", "/.//h/p" },
+        .{ "./a:b", "./a:b" },
+        .{ "x/../a:b", "/a:b" },
+        .{ "./a/b:c", "a/b:c" },
+        .{ "./1:b", "1:b" },
+    }) |case| {
+        errdefer std.debug.print("input '{s}'\n", .{case[0]});
+        var once = try uri.normalize(allocator, try uri.parse(case[0]));
+        defer once.deinit(allocator);
+        try std.testing.expectEqualStrings(case[1], once.raw);
+        var twice = try uri.normalize(allocator, try uri.parse(once.raw));
+        defer twice.deinit(allocator);
+        try std.testing.expectEqualStrings(case[1], twice.raw);
+    }
+}
+
+test "RFC 8141 - the path of a URN ends before its query and fragment" {
+    const parsed = try uri.parse("urn:example:a?+r?=q#f");
+    try std.testing.expectEqualStrings("example:a", parsed.path);
+    try std.testing.expectEqualStrings("+r?=q", parsed.query.?);
+    try std.testing.expectEqualStrings("f", parsed.fragment.?);
+    try std.testing.expectEqualStrings("a", parsed.urn.?.nss.?);
+    try std.testing.expectEqualStrings("r", parsed.urn.?.r_component.?);
+    try std.testing.expectEqualStrings("q", parsed.urn.?.q_component.?);
+    try std.testing.expectEqualStrings("f", parsed.urn.?.f_component.?);
+
+    try expectResolutions(&.{
+        .{ .base = "urn:ab:c?x", .reference = "?q", .expected = "urn:ab:c?q" },
+        .{ .base = "urn:ab:c?x#f", .reference = "#g", .expected = "urn:ab:c?x#g" },
+        .{ .base = "urn:ab:c?x#f", .reference = "", .expected = "urn:ab:c?x" },
+        .{ .base = "http://h/", .reference = "urn:ab:c?=/a/../b", .expected = "urn:ab:c?=/a/../b" },
+        .{ .base = "urn:ab:c", .reference = "//h/p", .expected = "urn://h/p" },
+    });
+
+    const allocator = std.testing.allocator;
+    var normalized = try uri.normalize(allocator, try uri.parse("urn:ab:c?=/a/../b"));
+    defer normalized.deinit(allocator);
+    try std.testing.expectEqualStrings("urn:ab:c?=/a/../b", normalized.raw);
+
+    // A namespace identifier has at least two characters: letters, digits, "-".
+    try std.testing.expectEqualStrings("ab", (try uri.parse("urn:ab:c")).urn.?.nid.?);
+    for ([_][]const u8{ "urn:a:b", "urn://h", "urn://h:80", "urn://h/a:b", "urn:a?b:c" }) |input| {
+        try std.testing.expectError(error.InvalidScheme, uri.parse(input));
+    }
+}

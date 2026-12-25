@@ -104,7 +104,12 @@ pub const Uri = struct {
 
     /// The host component (e.g., "example.com", "192.168.1.1", "[::1]")
     /// RFC 3986 Section 3.2.2
+    /// Null if there is no authority, and also if its host is empty (see `empty_host`).
     host: ?[]const u8 = null,
+
+    /// Whether there is an authority with an empty host (e.g., "file:///a", "//:80").
+    /// RFC 3986 Section 5.3 distinguishes it from a missing authority ("file:/a").
+    empty_host: bool = false,
 
     /// The port number (e.g., 80, 443, 8080)
     /// RFC 3986 Section 3.2.3
@@ -157,18 +162,18 @@ pub const Uri = struct {
 
     /// Check if the URI has an authority component.
     pub fn hasAuthority(self: Uri) bool {
-        return self.host != null;
+        return self.host != null or self.empty_host;
     }
 
     /// Get the authority component as a string.
-    /// Returns null if there is no authority.
+    /// Returns null if there is no authority, and "" if it is empty ("file:///a").
     pub fn authority(self: Uri) ?[]const u8 {
-        if (self.host == null) return null;
+        if (!self.hasAuthority()) return null;
 
         // Fast path: when there is no userinfo and no port, the authority IS
         // the host. Correct for owned URIs (resolve/normalize/dupe) whose `raw`
         // may be empty or pre-normalization.
-        if (self.userinfo == null and self.raw_port == null) return self.host;
+        if (self.userinfo == null and self.raw_port == null) return self.host orelse "";
 
         // Otherwise the authority is contiguous in `raw`. resolve()/normalize()
         // keep `raw` accurate by re-serializing; parse() keeps the original.
@@ -206,17 +211,24 @@ pub const Uri = struct {
         }
 
         // Authority
-        if (self.host != null) {
+        if (self.hasAuthority()) {
             try writer.writeAll("//");
             if (self.userinfo) |ui| {
                 try writer.writeAll(ui);
                 try writer.writeByte('@');
             }
-            try writer.writeAll(self.host.?);
+            try writer.writeAll(self.host orelse "");
             if (self.raw_port) |p| {
                 try writer.writeByte(':');
                 try writer.writeAll(p);
             }
+        } else if (mem.startsWith(u8, self.path, "//")) {
+            // Without the "/." the path would be read as an authority.
+            try writer.writeAll("/.");
+        } else if (self.scheme == null and parseScheme(self.path) != null) {
+            // Without the "./" the first segment would be read as a scheme
+            // (RFC 3986 Section 4.2).
+            try writer.writeAll("./");
         }
 
         // Path
@@ -281,6 +293,7 @@ pub const Uri = struct {
             .scheme = scheme,
             .userinfo = userinfo,
             .host = host,
+            .empty_host = self.empty_host,
             .port = self.port,
             .path = path,
             .query = query,
@@ -375,14 +388,13 @@ pub fn parseWithOptions(input: []const u8, options: ParseOptions) ParseError!Uri
             // Check for URN scheme - parse according to RFC 8141
             if (ascii.eqlIgnoreCase(result.scheme.?, "urn")) {
                 result.urn = try parseUrn(input[pos..]);
-                // For URNs, the path contains the full URN-specific part
-                result.path = input[pos..];
-                return result;
+                // The generic components follow below: the path is NID ":" NSS,
+                // and the query holds the r- and q-component.
             }
         }
     }
 
-    // Check for authority (starts with "//")
+    // Check for authority (starts with "//"); parseUrn refuses one
     if (pos + 1 < input.len and input[pos] == '/' and input[pos + 1] == '/') {
         pos += 2; // Skip "//"
 
@@ -501,6 +513,8 @@ fn parseAuthority(authority: []const u8, result: *Uri) ParseError!void {
         }
         if (host_end > 0) {
             result.host = remaining[0..host_end];
+        } else {
+            result.empty_host = true;
         }
         remaining = remaining[host_end..];
     }
@@ -531,10 +545,13 @@ fn parseUrn(input: []const u8) ParseError!UrnComponents {
     var remaining = input;
 
     // Parse NID (Namespace Identifier)
-    // Must be at least 2 characters, followed by ':'
+    // Must be at least 2 letters, digits or hyphens, followed by ':'
     if (mem.indexOf(u8, remaining, ":")) |nid_end| {
         if (nid_end < 2) {
             return ParseError.InvalidScheme; // NID too short
+        }
+        for (remaining[0..nid_end]) |c| {
+            if (!ascii.isAlphanumeric(c) and c != '-') return ParseError.InvalidScheme;
         }
         result.nid = remaining[0..nid_end];
         remaining = remaining[nid_end + 1 ..];
@@ -612,6 +629,7 @@ pub fn resolve(allocator: Allocator, base: Uri, reference: Uri) (ParseError || A
     var src_scheme: ?[]const u8 = null;
     var src_userinfo: ?[]const u8 = null;
     var src_host: ?[]const u8 = null;
+    var src_empty_host = false;
     var src_port: ?u16 = null;
     var src_raw_port: ?[]const u8 = null;
     var src_query: ?[]const u8 = null;
@@ -622,6 +640,7 @@ pub fn resolve(allocator: Allocator, base: Uri, reference: Uri) (ParseError || A
         src_scheme = reference.scheme;
         src_userinfo = reference.userinfo;
         src_host = reference.host;
+        src_empty_host = reference.empty_host;
         src_port = reference.port;
         src_raw_port = reference.raw_port;
         allocated_path = if (pathHasDotSegments(reference.path))
@@ -630,10 +649,11 @@ pub fn resolve(allocator: Allocator, base: Uri, reference: Uri) (ParseError || A
             try allocator.dupe(u8, reference.path);
         src_query = reference.query;
     } else {
-        if (reference.host != null) {
+        if (reference.hasAuthority()) {
             // Reference has authority
             src_userinfo = reference.userinfo;
             src_host = reference.host;
+            src_empty_host = reference.empty_host;
             src_port = reference.port;
             src_raw_port = reference.raw_port;
             allocated_path = if (pathHasDotSegments(reference.path))
@@ -643,11 +663,8 @@ pub fn resolve(allocator: Allocator, base: Uri, reference: Uri) (ParseError || A
             src_query = reference.query;
         } else {
             if (reference.path.len == 0) {
-                // Empty reference path - use base path
-                allocated_path = if (pathHasDotSegments(base.path))
-                    try removeDotSegments(allocator, base.path)
-                else
-                    try allocator.dupe(u8, base.path);
+                // Empty reference path - use base path as it is
+                allocated_path = try allocator.dupe(u8, base.path);
                 if (reference.query != null) {
                     src_query = reference.query;
                 } else {
@@ -678,6 +695,7 @@ pub fn resolve(allocator: Allocator, base: Uri, reference: Uri) (ParseError || A
             }
             src_userinfo = base.userinfo;
             src_host = base.host;
+            src_empty_host = base.empty_host;
             src_port = base.port;
             src_raw_port = base.raw_port;
         }
@@ -708,6 +726,7 @@ pub fn resolve(allocator: Allocator, base: Uri, reference: Uri) (ParseError || A
         .scheme = owned_scheme,
         .userinfo = owned_userinfo,
         .host = owned_host,
+        .empty_host = src_empty_host,
         .port = src_port,
         .path = allocated_path,
         .query = owned_query,
@@ -725,7 +744,7 @@ pub fn resolve(allocator: Allocator, base: Uri, reference: Uri) (ParseError || A
 
 /// Merge base and reference paths (RFC 3986 Section 5.2.3).
 fn mergePaths(allocator: Allocator, base: Uri, ref_path: []const u8) Allocator.Error![]u8 {
-    if (base.host != null and base.path.len == 0) {
+    if (base.hasAuthority() and base.path.len == 0) {
         // Base has authority and empty path
         const result = try allocator.alloc(u8, 1 + ref_path.len);
         result[0] = '/';
@@ -1045,7 +1064,7 @@ pub fn normalize(allocator: Allocator, uri_input: Uri) (ParseError || Allocator.
 
         // Ensure path is "/" when authority is present and path is empty
         // (for schemes like http, https, ftp, etc.)
-        if (result.host != null and result.path.len == 0) {
+        if (result.hasAuthority() and result.path.len == 0) {
             // Compute the new buffer BEFORE freeing the old one: `errdefer
             // result.deinit()` is armed, so a failed alloc after free() would
             // double-free the dangling path.
